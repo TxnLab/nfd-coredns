@@ -26,6 +26,7 @@ import (
 	"github.com/coredns/coredns/plugin/forward"
 	"github.com/coredns/coredns/plugin/pkg/proxy"
 	"github.com/coredns/coredns/plugin/pkg/transport"
+	"github.com/coredns/coredns/plugin/pkg/upstream"
 
 	"github.com/TxnLab/nfd-coredns/internal/nfd"
 )
@@ -77,6 +78,11 @@ func setupNfd(c *caddy.Controller) error {
 			if err != nil {
 				log.Fatalf("failed to parse zone: %v", err)
 			}
+			// The file plugin resolves an out-of-zone CNAME target (e.g. the
+			// _acme-challenge CNAME to certificatemanager.goog) through Upstream.
+			// Its own setup sets this, file.Parse doesn't: since CoreDNS 1.15 a
+			// nil Upstream makes every non-CNAME query at such a name SERVFAIL.
+			parsedZone.Upstream = upstream.New()
 			zoneConfig[origin] = parsedZone
 
 			// Extract SOA from this server block's zone for use in negative responses

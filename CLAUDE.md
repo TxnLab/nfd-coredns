@@ -75,9 +75,9 @@ lint or vet step, so don't assume a linter will catch anything.
 `nfd` is the **last** entry in `dnsserver.Directives` (`main.go:26-42`). The chain is not a
 flat list:
 
-- `NfdPlugin.Next` **is** the `file` plugin, holding the embedded zones (`setup.go:90-95`).
+- `NfdPlugin.Next` **is** the `file` plugin, holding the embedded zones (`setup.go:96-101`).
 - `NfdPlugin.Forwarder` is a **separate** `forward` handler pointed at `1.1.1.1:53`
-  (`setup.go:99-101`), invoked selectively through a `nonwriter` in `LookupViaForwarder`
+  (`setup.go:105-107`), invoked selectively through a `nonwriter` in `LookupViaForwarder`
   (`nfd.go:422-436`) — it is *not* chained after `file`.
 
 ### Key Files
@@ -113,10 +113,10 @@ type NfdFetcher interface {
 ## Configuration (Corefile)
 
 Directives: `node` (required), `token`, `registryid`, `algoxyzip`, `cachemins`. Parsed in
-`nfdParse` (`setup.go:130-219`); each rejects zero or multiple values, and `algoxyzip` is
+`nfdParse` (`setup.go:136-225`); each rejects zero or multiple values, and `algoxyzip` is
 validated as IPv4.
 
-Defaults are `setup.go:33-38` — **not** the values in the example `Corefile`:
+Defaults are `setup.go:34-39` — **not** the values in the example `Corefile`:
 
 ```go
 defRegId        = 760937186
@@ -147,13 +147,20 @@ Behavior that is easy to break and not obvious from a single file:
 3. **NXDOMAIN vs NODATA** hinges on `NameExistsInJsonRRs` (`nfd.go:329-339`,
    `dnsjson.go:70-77`): name has records of *another* type → NODATA (NOERROR); name has no
    records at all → NXDOMAIN. Both carry the SOA from `zoneSOA`, extracted from the server
-   block's own embedded zone at `setup.go:83-87`.
+   block's own embedded zone at `setup.go:89-93`.
 
 4. **`_`-prefixed labels in the NFD-name position are never NFD lookups.** `nfd.go:224-226`
    returns `Result.Delegation` for names like `_psl.algo` / `_acme-challenge.algo`, which
    `ServeDNS` (`nfd.go:98-111`) rewrites back to the zone origin and hands to the `file`
    plugin. This is *not* a DNS NS referral. Note `_dnslink.patrick.algo` is unaffected —
    the check looks at the second-to-last label.
+   That `file` plugin is hand-built from `file.Parse`, so each zone's `Upstream` must be set
+   explicitly (`upstream.New()`, as the file plugin's own setup does). The zone's
+   out-of-zone CNAME (`_acme-challenge` → `certificatemanager.goog`, which renews the
+   `algo.xyz` cert) is resolved through it, and since CoreDNS 1.15 a nil `Upstream` turns
+   every non-CNAME query there into SERVFAIL. That expired the cert once. Regression test:
+   `TestEmbeddedZoneOutOfZoneCNAME` (`server_test.go`), which runs a real in-process server
+   because `upstream.Lookup` needs one.
 
 5. **"Delegated segment" means NFD ownership, not DNS delegation.** `nfdrr.go:131-160`: a
    segment owned by a different account serves *only* its own records; a same-owner segment
@@ -263,7 +270,8 @@ match its embedded zone and produce a proper NXDOMAIN+SOA.
 
 ## Tests
 
-Six test files, all table-driven with `t.Run`, using testify (`assert`/`require`) except
-`misc_test.go`. Mocks are hand-written locally — `mockNfdRRHandler`, `mockForwarder`,
+Seven test files, all table-driven with `t.Run`, using testify (`assert`/`require`) except
+`misc_test.go`. `server_test.go` is the only one that starts a real CoreDNS server (via
+`caddy.Start` on port 0) to exercise the full plugin chain. Mocks are hand-written locally — `mockNfdRRHandler`, `mockForwarder`,
 `mockNextPlugin`, `testResponseWriter` in `nfd_test.go`; `mockNfdFetcher` in
 `nfdrr_test.go`. No testdata dirs, no golden files, no mock framework, no `go:generate`.
