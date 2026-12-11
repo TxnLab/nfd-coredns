@@ -24,7 +24,7 @@ submission for `algo.xyz` (see the `_psl` TXT record in `internal/zones/algo.xyz
 
 ## Build & Test Commands
 
-Requires **Go 1.27.3+** (`go.mod` floor). All builds track the latest 1.27.x: setup-go uses
+Requires **Go 1.27.5+** (`go.mod` floor). All builds track the latest 1.27.x: setup-go uses
 `1.27.x` + `check-latest`, go-release-action's bare `1.27` resolves the newest patch, and the
 Dockerfile's floating `golang:1.27-alpine` is pulled fresh (`--pull`). Bump the `go.mod`
 floor when a security patch lands so a stale toolchain fails instead of building.

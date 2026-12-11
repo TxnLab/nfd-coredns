@@ -143,7 +143,7 @@ go build -v -o out/ \
 docker buildx build --platform linux/amd64 -t nfddns:latest .
 ```
 
-Requires **Go 1.27.3+** (the `go` line in `go.mod`). CI, release, and Docker builds track the latest 1.27.x patch release.
+Requires **Go 1.27.5+** (the `go` line in `go.mod`). CI, release, and Docker builds track the latest 1.27.x patch release.
 Go 1.27 enables the JSON v2 implementation by default, so `encoding/json` is v2-backed with no build tag.
 
 ## Testing
