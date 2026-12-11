@@ -131,7 +131,10 @@ func (n *NfdPlugin) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.M
 		w.WriteMsg(a)
 		return dns.RcodeNameError, nil
 	case ServerFailure:
-		log.Warningf("server failure for %s (ServFail)", state.Name())
+		// Debug, not Warning: every path in Lookup that returns ServerFailure logs its
+		// own cause, except fetch overload, which is deliberately rate-limited and must
+		// not be logged per query. Keep it that way when adding a ServerFailure return.
+		log.Debugf("server failure for %s (ServFail)", state.Name())
 		a.Rcode = dns.RcodeServerFailure
 		return dns.RcodeServerFailure, nil
 	case NotImplemented:
@@ -201,7 +204,9 @@ func (n *NfdPlugin) Lookup(ctx context.Context, state request.Request) ([]dns.RR
 
 	// parse out the domain into parts (won't have . terminator)
 	qnameSplit = dns.SplitDomainName(qname)
-	log.Infof("Lookup: qname: %s qtype: %s", qname, dns.TypeToString[qtype])
+	// Debug: runs for every query, including every name in a random-name flood. The `log`
+	// plugin already records each query with its rcode.
+	log.Debugf("Lookup: qname: %s qtype: %s", qname, dns.TypeToString[qtype])
 	if len(qnameSplit) < 2 {
 		// We should only have gotten here if via internal CNAME -> lookup process - so do resolve via
 		// external forwarder (google)
@@ -238,7 +243,11 @@ func (n *NfdPlugin) Lookup(ctx context.Context, state request.Request) ([]dns.RR
 		return nil, nil, nil, NoData
 	}
 	if err != nil {
-		log.Errorf("error getting NFD: %s: %v", qname, err)
+		// Overload is logged as a rate-limited count by the fetcher; logging it per
+		// query would amplify exactly the flood that triggers it.
+		if !errors.Is(err, nfd.ErrFetchOverloaded) {
+			log.Errorf("error getting NFD: %s: %v", qname, err)
+		}
 		return nil, nil, nil, ServerFailure
 	}
 
@@ -257,6 +266,7 @@ func (n *NfdPlugin) Lookup(ctx context.Context, state request.Request) ([]dns.RR
 
 	cnameRrs, err := n.Query(mergedJsonRrs, qname, dns.TypeCNAME)
 	if err != nil {
+		log.Warningf("error building CNAME records for %s: %v", qname, err)
 		return nil, nil, nil, ServerFailure
 	}
 	if len(cnameRrs) > 0 && nfd.NameHasOtherThanCNAME(mergedJsonRrs, qname) {
@@ -271,6 +281,7 @@ func (n *NfdPlugin) Lookup(ctx context.Context, state request.Request) ([]dns.RR
 		case dns.TypeA, dns.TypeAAAA:
 			stored, err := n.Query(mergedJsonRrs, qname, qtype)
 			if err != nil {
+				log.Warningf("error building %s records for %s: %v", dns.TypeToString[qtype], qname, err)
 				return nil, nil, nil, ServerFailure
 			}
 			if len(stored) > 0 {
@@ -324,6 +335,7 @@ func (n *NfdPlugin) Lookup(ctx context.Context, state request.Request) ([]dns.RR
 		if errors.Is(err, errNotImplemented) {
 			return nil, nil, nil, NotImplemented
 		}
+		log.Warningf("error building %s records for %s: %v", dns.TypeToString[qtype], qname, err)
 		return nil, nil, nil, ServerFailure
 	}
 	if len(rrs) == 0 {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/algorand/go-algorand-sdk/v2/client/v2/algod"
+	"github.com/algorand/go-algorand-sdk/v2/client/v2/indexer"
 	"github.com/coredns/caddy"
 	"github.com/miekg/dns"
 
@@ -54,9 +55,24 @@ func setupNfd(c *caddy.Controller) error {
 	if err != nil {
 		return plugin.Error(pluginName, err)
 	}
-	algoClient, err := algod.MakeClient(pluginCfg.nodeUrl, pluginCfg.token)
+	algoClient, err := algod.MakeClientWithTransport(pluginCfg.nodeUrl, pluginCfg.token, nil, nfd.NewAlgodTransport())
 	if err != nil {
 		return plugin.Error(pluginName, err)
+	}
+	// Optional known-names set: routes lookups for names that don't exist on chain away
+	// from the main fetch budget. Its loader starts on the first query (not OnStartup:
+	// a reload whose servers fail to bind never runs OnShutdown) and stops on shutdown.
+	var knownNames *nfd.KnownNames
+	if pluginCfg.indexerUrl != "" {
+		indexerClient, err := indexer.MakeClient(pluginCfg.indexerUrl, "")
+		if err != nil {
+			return plugin.Error(pluginName, err)
+		}
+		knownNames = nfd.NewKnownNames(algoClient, indexerClient, pluginCfg.registryID)
+		c.OnShutdown(func() error {
+			knownNames.Stop()
+			return nil
+		})
 	}
 	serverZone := dnsserver.GetConfig(c).Zone
 	dnsserver.GetConfig(c).AddPlugin(func(next plugin.Handler) plugin.Handler {
@@ -114,6 +130,7 @@ func setupNfd(c *caddy.Controller) error {
 				pluginCfg.registryID,
 				pluginCfg.algoXyzIp,
 				time.Duration(pluginCfg.cacheMins)*time.Minute,
+				knownNames,
 			),
 			zoneSOA:    zoneSOA,
 			zoneOrigin: dnsserver.GetConfig(c).Zone,
@@ -131,6 +148,7 @@ type nfdPluginConfig struct {
 	registryID uint64
 	algoXyzIp  string
 	cacheMins  int
+	indexerUrl string
 }
 
 func nfdParse(c *caddy.Controller) (*nfdPluginConfig, error) {
@@ -140,6 +158,7 @@ func nfdParse(c *caddy.Controller) (*nfdPluginConfig, error) {
 		registryID uint64 = defRegId
 		algoXyzIp  string = defAlgoXyzIp
 		cacheMins  int    = defCacheMinutes
+		indexerUrl string
 		err        error
 	)
 
@@ -164,6 +183,15 @@ func nfdParse(c *caddy.Controller) (*nfdPluginConfig, error) {
 				return nil, c.Errf("invalid token; multiple values")
 			}
 			token = args[0]
+		case "indexer":
+			args := c.RemainingArgs()
+			if len(args) == 0 {
+				return nil, c.Errf("invalid indexer; no value")
+			}
+			if len(args) > 1 {
+				return nil, c.Errf("invalid indexer; multiple values")
+			}
+			indexerUrl = args[0]
 		case "algoxyzip":
 			args := c.RemainingArgs()
 			if len(args) == 0 {
@@ -209,11 +237,12 @@ func nfdParse(c *caddy.Controller) (*nfdPluginConfig, error) {
 		return nil, c.Errf("no node")
 	}
 	log.Infof(
-		"node: %s, registryID: %d, algoXyzIp: %s, cacheMins: %d",
+		"node: %s, registryID: %d, algoXyzIp: %s, cacheMins: %d, indexer: %q",
 		node,
 		registryID,
 		algoXyzIp,
 		cacheMins,
+		indexerUrl,
 	)
 	return &nfdPluginConfig{
 		nodeUrl:    node,
@@ -221,5 +250,6 @@ func nfdParse(c *caddy.Controller) (*nfdPluginConfig, error) {
 		registryID: registryID,
 		algoXyzIp:  algoXyzIp,
 		cacheMins:  cacheMins,
+		indexerUrl: indexerUrl,
 	}, nil
 }

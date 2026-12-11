@@ -25,6 +25,7 @@ import (
 	"unicode"
 
 	"github.com/algorand/go-algorand-sdk/v2/client/v2/algod"
+	"github.com/algorand/go-algorand-sdk/v2/client/v2/common"
 	"github.com/algorand/go-algorand-sdk/v2/client/v2/common/models"
 	"github.com/algorand/go-algorand-sdk/v2/crypto"
 	"github.com/algorand/go-algorand-sdk/v2/types"
@@ -166,6 +167,13 @@ func (n *nfdFetcher) FindNFDAppIDByName(ctx context.Context, nfdName string) (ui
 		appID := binary.BigEndian.Uint64(boxValue.Value[8:])
 		return appID, nil
 	}
+	// Only a definitive 404 means "no V2 registry box". Any other failure (429, 5xx,
+	// timeout) must surface as an error: falling through to V1 would turn it into the V1
+	// lookup's genuine 404 for a V2 name, and a real NFD would be negatively cached as
+	// NXDOMAIN for a whole cachemins period (gotcha 13).
+	if !isNotFound(err) {
+		return 0, fmt.Errorf("registry box lookup for nfd name:%s: %w", nfdName, err)
+	}
 	// ============
 	// fall back to V1 approach
 	// Read the local state for our registry SC from this specific account
@@ -173,7 +181,7 @@ func (n *nfdFetcher) FindNFDAppIDByName(ctx context.Context, nfdName string) (ui
 	address, _ := nameLSIG.Address()
 	account, err := n.Client.AccountApplicationInformation(address.String(), n.RegistryId).Do(ctx)
 	if err != nil {
-		if strings.Contains(err.Error(), "404") {
+		if isNotFound(err) {
 			return 0, ErrNfdNotFound
 		}
 		return 0, fmt.Errorf("failed to get account data for account:%s : %w", address, err)
@@ -186,43 +194,56 @@ func (n *nfdFetcher) FindNFDAppIDByName(ctx context.Context, nfdName string) (ui
 	return nfdAppID, nil
 }
 
+// maxBoxPages bounds the pagination loop in GetApplicationBoxes. An NFD has a few dozen
+// boxes at most; this only guards against a server that keeps handing back a next-token.
+const maxBoxPages = 100
+
+// GetApplicationBoxes returns the values of the app's boxes, limited to propertyList when
+// it is non-nil. Names and values come back together (include=values), so this costs one
+// algod round trip per page instead of a listing call plus one call per box. Requesting
+// values puts the endpoint in pagination mode, where the server caps each response's
+// size: follow next-token, pinning every later page to the first page's round so the set
+// is read from a single block.
 func (n *nfdFetcher) GetApplicationBoxes(ctx context.Context, appID uint64, propertyList []string) (map[string][]byte, error) {
+	boxData := map[string][]byte{}
 	var (
-		wg      syncutil.WaitGroup
-		boxData = map[string][]byte{}
-		mapLock sync.Mutex
+		next  string
+		round uint64
 	)
-
-	// First fetch the list of boxes
-	boxes, err := n.Client.GetApplicationBoxes(appID).Do(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("unable to retrieve boxes list: %w", err)
-	}
-
-	// Now fetch the data of all the boxes in parallel
-	for _, box := range boxes.Boxes {
-		if propertyList != nil {
-			if !slices.Contains(propertyList, string(box.Name)) {
+	for page := 0; ; page++ {
+		if page == maxBoxPages {
+			return nil, fmt.Errorf("box listing for app %d exceeded %d pages", appID, maxBoxPages)
+		}
+		req := n.Client.GetApplicationBoxes(appID).Include([]string{"values"})
+		if next != "" {
+			req = req.Next(next).Round(round)
+		}
+		resp, err := req.Do(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("unable to retrieve boxes for app %d: %w", appID, err)
+		}
+		if page == 0 {
+			round = resp.Round
+		}
+		for _, box := range resp.Boxes {
+			if propertyList != nil && !slices.Contains(propertyList, string(box.Name)) {
 				continue
 			}
+			boxData[string(box.Name)] = box.Value
 		}
-		wg.Run(func(val interface{}) error {
-			boxName := val.([]byte)
-			boxValue, err := n.Client.GetApplicationBoxByName(appID, boxName).Do(ctx)
-			if err != nil {
-				return fmt.Errorf("unable to fetch box:%s, error:%w", string(boxName), err)
-			}
-			mapLock.Lock()
-			boxData[string(boxName)] = boxValue.Value
-			mapLock.Unlock()
-			return nil
-		}, box.Name)
+		if resp.NextToken == "" {
+			return boxData, nil
+		}
+		next = resp.NextToken
 	}
-	errs := wg.Wait()
-	if errs != nil {
-		return nil, fmt.Errorf("error retrieving box data: %w", errs[0])
-	}
-	return boxData, nil
+}
+
+// isNotFound reports whether err is algod's HTTP 404, which the SDK returns as
+// common.NotFound. Matching the type, not "404" in the message text, keeps an unrelated
+// error that happens to contain those digits from reading as not-found.
+func isNotFound(err error) bool {
+	var nf common.NotFound
+	return errors.As(err, &nf)
 }
 
 func GetRegistryBoxNameForNFD(nfdName string) []byte {

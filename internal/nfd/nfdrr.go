@@ -35,9 +35,15 @@ type nfdRRHandler struct {
 	rrCache    *expirable.LRU[string, []JsonRr]
 }
 
-func NewNfdRRHandler(client *algod.Client, registryID uint64, algoXyzIp string, cacheTtl time.Duration) NfdRRHandler {
+// NewNfdRRHandler builds the handler. known may be nil, in which case every name shares
+// the single fetch budget (no probe lane).
+func NewNfdRRHandler(client *algod.Client, registryID uint64, algoXyzIp string, cacheTtl time.Duration, known *KnownNames) NfdRRHandler {
+	fetcher := newGuardedFetcher(newNfdFetcher(client, registryID, algoXyzIp), defaultFetchTimeout, defaultSlotWait, defaultMaxConcurrentFetches)
+	if known != nil {
+		fetcher.withKnownNames(known, defaultProbeFetches)
+	}
 	return &nfdRRHandler{
-		nfdFetcher: newNfdFetcher(client, registryID, algoXyzIp),
+		nfdFetcher: fetcher,
 		nfdCache:   expirable.NewLRU[string, Properties](50000, nil, cacheTtl),
 		rrCache:    expirable.NewLRU[string, []JsonRr](50000, nil, cacheTtl),
 	}
@@ -97,13 +103,16 @@ func (n *nfdRRHandler) GetNfdRRs(ctx context.Context, log clog.P, qname string) 
 	// fetch (valid) NFDs (ie: _atproto.patrick.algo won't try to fetch _atproto.patrick.algo as a segment)
 	nfdData, err := n.fetchNFDs(ctx, log, nfdsToFetch)
 	if err != nil {
-		if errors.Is(err, ErrNfdNotFound) {
-			log.Infof("nfd %v not found: %v", nfdsToFetch, err)
-			return nil, err
-		} else {
+		switch {
+		case errors.Is(err, ErrNfdNotFound):
+			// Debug: fires for every name in a random-name flood.
+			log.Debugf("nfd %v not found: %v", nfdsToFetch, err)
+		case errors.Is(err, ErrFetchOverloaded):
+			// not logged per query - guardedFetcher logs a rate-limited count
+		default:
 			log.Warningf("nfds %v error in fetch: %v", nfdsToFetch, err)
-			return nil, err
 		}
+		return nil, err
 	}
 	var rootFound bool
 	nfdRootData, rootFound = nfdData[nfdRootName]
@@ -114,7 +123,7 @@ func (n *nfdRRHandler) GetNfdRRs(ctx context.Context, log clog.P, qname string) 
 		// fetch. Both mean "no such NFD", so report it as such: a generic error
 		// here would surface as SERVFAIL instead of the NXDOMAIN the caller
 		// produces for ErrNfdNotFound.
-		log.Infof("nfd %s not found (absent from fetch result)", nfdRootName)
+		log.Debugf("nfd %s not found (absent from fetch result)", nfdRootName)
 		return nil, ErrNfdNotFound
 	}
 	if nfdRootData.Internal["name"] != nfdRootName {
@@ -209,7 +218,9 @@ func (n *nfdRRHandler) fetchNFDs(ctx context.Context, log clog.P, names []string
 		// cached here. Caching them as not-found would turn a momentary blip into
 		// sustained failures for a whole cache period, including for healthy
 		// segments whose root happened to be in the failed batch.
-		log.Warningf("nfds %v error in fetch, not caching: %v", namesToFetch, err)
+		if !errors.Is(err, ErrFetchOverloaded) {
+			log.Warningf("nfds %v error in fetch, not caching: %v", namesToFetch, err)
+		}
 		return nil, err
 	}
 	// Add the names that were definitively NOT found to our cache - as not-found

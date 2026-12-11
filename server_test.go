@@ -6,7 +6,12 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/coredns/caddy"
 	"github.com/coredns/coredns/core/dnsserver"
@@ -27,6 +32,58 @@ const serverCorefile = `algo.xyz:0 {
 		node http://127.0.0.1:1
 	}
 }`
+
+// TestKnownNamesWiring runs the plugin with `indexer` set against fake algod/indexer
+// endpoints: the known-names loader must not start at setup, must start on the first
+// query, and must list both the registry boxes (algod) and registry accounts (indexer).
+func TestKnownNamesWiring(t *testing.T) {
+	var boxListings, accountSearches atomic.Int32
+	algodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/boxes"):
+			boxListings.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"boxes":[],"round":1}`))
+		default: // registry box by name, V1 account: the queried name doesn't exist
+			http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(algodSrv.Close)
+	idxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		accountSearches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"accounts":[]}`))
+	}))
+	t.Cleanup(idxSrv.Close)
+
+	caddy.Quiet = true
+	dnsserver.Quiet = true
+	corefile := `algo.xyz:0 {
+	rewrite stop {
+		name regex (.*)\.algo\.xyz {1}.algo
+		answer name (.*)\.algo {1}.algo.xyz
+	}
+	nfd {
+		node ` + algodSrv.URL + `
+		indexer ` + idxSrv.URL + `
+	}
+}`
+	instance, err := caddy.Start(corefileInput(corefile))
+	require.NoError(t, err)
+	t.Cleanup(func() { instance.Stop() })
+	addr := instance.Servers()[0].LocalAddr().String()
+
+	assert.Zero(t, boxListings.Load()+accountSearches.Load(), "loader must not start before the first query")
+
+	req := new(dns.Msg)
+	req.SetQuestion("doesnotexist.algo.xyz.", dns.TypeA)
+	resp, err := dns.Exchange(req, addr)
+	require.NoError(t, err)
+	assert.Equal(t, dns.RcodeToString[dns.RcodeNameError], dns.RcodeToString[resp.Rcode])
+
+	require.Eventually(t, func() bool { return boxListings.Load() > 0 && accountSearches.Load() > 0 },
+		5*time.Second, 5*time.Millisecond, "first query starts loading both sets")
+}
 
 type corefileInput string
 

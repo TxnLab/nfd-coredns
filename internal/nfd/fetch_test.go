@@ -6,14 +6,85 @@
 package nfd
 
 import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/algorand/go-algorand-sdk/v2/client/v2/algod"
 	"github.com/algorand/go-algorand-sdk/v2/crypto"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// FindNFDAppIDByName may fall back from the V2 registry box to the V1 LSIG account only
+// on a definitive 404. Any other V2 failure must surface as an error: otherwise a V2
+// NFD's genuine V1 404 is cached as not-found and the NFD answers NXDOMAIN.
+func TestFindNFDAppIDByName_FallbackOnlyOn404(t *testing.T) {
+	v2Box := make([]byte, 16)
+	binary.BigEndian.PutUint64(v2Box[8:], 4242)
+
+	tests := []struct {
+		name        string
+		boxStatus   int // registry box response
+		acctStatus  int // V1 account response
+		wantAppID   uint64
+		wantErrIs   error
+		wantErr     bool
+		wantV1Calls int32
+	}{
+		{name: "V2 box found", boxStatus: 200, wantAppID: 4242},
+		{name: "no box, no V1 account: not found", boxStatus: 404, acctStatus: 404, wantErrIs: ErrNfdNotFound, wantV1Calls: 1},
+		{name: "no box, V1 lookup fails: error, not not-found", boxStatus: 404, acctStatus: 500, wantErr: true, wantV1Calls: 1},
+		{name: "box lookup 500: error, no V1 fallback", boxStatus: 500, wantErr: true},
+		{name: "box lookup 429: error, no V1 fallback", boxStatus: 429, wantErr: true},
+		{name: "box lookup 400: error, no V1 fallback", boxStatus: 400, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var v1Calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/box"):
+					if tt.boxStatus != 200 {
+						http.Error(w, `{"message":"box says `+strconv.Itoa(tt.boxStatus)+`"}`, tt.boxStatus)
+						return
+					}
+					writeJSON(w, map[string]any{"name": "", "round": 1, "value": base64.StdEncoding.EncodeToString(v2Box)})
+				case strings.Contains(r.URL.Path, "/v2/accounts/"):
+					v1Calls.Add(1)
+					http.Error(w, `{"message":"account lookup"}`, tt.acctStatus)
+				default:
+					http.Error(w, "unexpected "+r.URL.Path, http.StatusTeapot)
+				}
+			}))
+			defer srv.Close()
+			client, err := algod.MakeClient(srv.URL, "token")
+			require.NoError(t, err)
+			f := &nfdFetcher{Client: client, RegistryId: 760937186}
+
+			appID, err := f.FindNFDAppIDByName(context.Background(), "patrick.algo")
+			switch {
+			case tt.wantErrIs != nil:
+				require.ErrorIs(t, err, tt.wantErrIs)
+			case tt.wantErr:
+				require.Error(t, err)
+				assert.NotErrorIs(t, err, ErrNfdNotFound, "a transient failure must never read as not-found")
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantAppID, appID)
+			}
+			assert.Equal(t, tt.wantV1Calls, v1Calls.Load())
+		})
+	}
+}
 
 func TestIsContractVersionAtLeast(t *testing.T) {
 	tests := []struct {

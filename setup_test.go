@@ -44,6 +44,7 @@ func TestNfdParse(t *testing.T) {
 				registryid 12345678
 				algoxyzip 192.168.1.100
 				cachemins 10
+				indexer https://mainnet-idx.4160.nodely.dev
 			}`,
 			expectError: false,
 			validate: func(t *testing.T, cfg *nfdPluginConfig) {
@@ -52,7 +53,35 @@ func TestNfdParse(t *testing.T) {
 				assert.Equal(t, uint64(12345678), cfg.registryID)
 				assert.Equal(t, "192.168.1.100", cfg.algoXyzIp)
 				assert.Equal(t, 10, cfg.cacheMins)
+				assert.Equal(t, "https://mainnet-idx.4160.nodely.dev", cfg.indexerUrl)
 			},
+		},
+		{
+			name: "indexer is optional",
+			input: `nfd {
+				node https://mainnet-api.4160.nodely.dev
+			}`,
+			validate: func(t *testing.T, cfg *nfdPluginConfig) {
+				assert.Empty(t, cfg.indexerUrl)
+			},
+		},
+		{
+			name: "indexer with no value",
+			input: `nfd {
+				node https://mainnet-api.4160.nodely.dev
+				indexer
+			}`,
+			expectError:   true,
+			errorContains: "invalid indexer; no value",
+		},
+		{
+			name: "indexer with multiple values",
+			input: `nfd {
+				node https://mainnet-api.4160.nodely.dev
+				indexer https://a https://b
+			}`,
+			expectError:   true,
+			errorContains: "invalid indexer; multiple values",
 		},
 		{
 			name: "missing node",

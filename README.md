@@ -25,7 +25,10 @@ NFDs store DNS records as JSON on the Algorand blockchain. This plugin fetches t
 1. DNS query arrives (e.g., `patrick.algo.xyz A`)
 2. CoreDNS `rewrite` plugin strips the `.xyz` suffix → `patrick.algo`
 3. NFD plugin checks its LRU cache for DNS records
-4. On cache miss, queries the Algorand blockchain via algod for the NFD's on-chain DNS properties
+4. On cache miss, queries the Algorand blockchain via algod for the NFD's on-chain DNS properties.
+   Fetches are deduplicated per name, time out after 3s, and at most 64 run at once; a lookup
+   that can't get a fetch slot within 200ms answers SERVFAIL (never cached) rather than queueing,
+   so a flood of random names degrades to SERVFAILs instead of exhausting memory
 5. Converts the NFD's JSON DNS data to standard DNS resource records
 6. Returns the DNS response (rewrite restores the `.xyz` suffix)
 
@@ -81,6 +84,7 @@ algo.xyz {
     nfd {
         node https://mainnet-api.4160.nodely.dev   # Algorand algod API URL (required)
         token ""                                    # algod auth token (optional)
+        indexer https://mainnet-idx.4160.nodely.dev # Indexer URL: enables the known-names set (optional)
         registryid 760937186                        # NFD Registry app ID
         cachemins 5                                 # LRU cache TTL in minutes (overrides the default of 1)
         algoxyzip 34.111.170.195                    # A record IP for placeholder responses (overrides 34.8.101.7)
@@ -103,6 +107,27 @@ algo.xyz {
 | `registryid` | No | `760937186` | NFD Registry smart contract application ID |
 | `cachemins` | No | `1` | Cache TTL in minutes |
 | `algoxyzip` | No | `34.8.101.7` | Default A record IP for expired/unowned NFDs |
+| `indexer` | No | — (disabled) | Algorand indexer URL. Enables the known-names set: lookups for names that don't exist on chain get their own small fetch budget, so a random-name flood can't starve real NFDs (see below) |
+
+### Known-names set (random-name flood protection)
+
+With `indexer` set, each pod loads the set of every existing NFD name in the background:
+V2 names and segments from the registry's box listing via algod (about 57k names, ~2s,
+reloaded every 5 minutes), and V1-only names from the registry's opted-in LSIG accounts
+via the indexer (about 33k, ~7s, loaded once, since V1 minting is permanently closed). It
+holds 8-byte hash prefixes, under 1MB.
+
+The set only routes lookups; it never answers them by itself:
+
+- **Known names** use the main budget (64 concurrent algod fetches).
+- **Unknown names** use a probe lane of 4. When the lane is free they are fetched as usual,
+  which is how an NFD minted since the last reload resolves, and a found name is added to the
+  set at once. When the lane is full (a flood), the name is answered NXDOMAIN without touching
+  algod. NXDOMAIN, unlike SERVFAIL, is negatively cached by resolvers, so the flood doesn't
+  come back as retries.
+
+Until both halves have loaded, or if the indexer is unreachable, every name is treated as
+known: behavior is then the same as without `indexer`.
 
 ## Building
 
@@ -147,6 +172,8 @@ go test -v -run TestGetNfdRRs ./internal/nfd
 │   ├── nfd/
 │   │   ├── nfdrr.go         # NfdRRHandler — lookup orchestration with LRU caching
 │   │   ├── fetch.go         # NfdFetcher — Algorand blockchain queries
+│   │   ├── guardedfetch.go  # Dedup, concurrency cap, and timeout around algod fetches
+│   │   ├── knownnames.go    # Set of existing NFD names (registry boxes + V1 accounts)
 │   │   ├── dnsjson.go       # JSON DNS record → DNS RR conversion
 │   │   └── misc.go          # NFD name validation
 │   └── zones/
