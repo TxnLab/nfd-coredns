@@ -7,9 +7,11 @@ package nfd
 
 import (
 	"context"
+	"embed"
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +45,40 @@ const (
 	maxV1Pages = 1000
 )
 
+// V1 snapshots, one per registry: v1names/<registryID>.bin holds the sorted big-endian
+// 8-byte address prefixes of every account opted into that registry. V1 minting is
+// permanently closed, so a snapshot is complete forever: a V1 NFD that upgrades gains a
+// registry name box (covered by the live V2 listing), and one that disappears only
+// leaves a harmless extra entry.
+//
+//go:generate go run ../../tools/genv1names -indexer https://mainnet-idx.4160.nodely.dev -registry 760937186 -out v1names/760937186.bin
+//go:generate go run ../../tools/genv1names -indexer https://testnet-idx.4160.nodely.dev -registry 84366825 -out v1names/84366825.bin
+//go:embed v1names/*.bin
+var v1Snapshots embed.FS
+
+// v1Snapshot returns the embedded V1 set for registryID, if one is shipped.
+func v1Snapshot(registryID uint64) (prefixSet, bool) {
+	raw, err := v1Snapshots.ReadFile("v1names/" + strconv.FormatUint(registryID, 10) + ".bin")
+	if err != nil || len(raw)%8 != 0 {
+		return nil, false
+	}
+	set := make(prefixSet, len(raw)/8)
+	for i := range set {
+		set[i] = binary.BigEndian.Uint64(raw[8*i:])
+	}
+	if !slices.IsSorted(set) {
+		slices.Sort(set)
+	}
+	return set, true
+}
+
+// HasV1Snapshot reports whether a V1 snapshot is embedded for registryID, in which
+// case the known-names set needs no indexer.
+func HasV1Snapshot(registryID uint64) bool {
+	_, err := v1Snapshots.Open("v1names/" + strconv.FormatUint(registryID, 10) + ".bin")
+	return err == nil
+}
+
 // nameSet reports whether an NFD name is believed to exist, and learns names found by
 // a fetch. guardedFetcher uses it only to route lookups, never to answer them directly.
 type nameSet interface {
@@ -69,12 +105,13 @@ func keyPrefix(b []byte) uint64 { return binary.BigEndian.Uint64(b[:8]) }
 // KnownNames is the set of every existing NFD name, built from chain state:
 //   - V2 names (and all segments) have a registry box named sha256("name/"+name),
 //     listed from algod and reloaded every refresh interval;
-//   - V1-only names have no box. They exist as LSIG accounts opted into the registry,
-//     listed once from the indexer: V1 minting is permanently closed, so that set can
-//     only shrink and never needs reloading.
+//   - V1-only names have no box. They exist as LSIG accounts opted into the registry.
+//     V1 minting is permanently closed, so that set never grows: it comes from the
+//     embedded snapshot for the registry when one ships (available instantly), else it
+//     is listed once from the indexer.
 //
-// Until both sets have loaded, every name is reported known (fail open), so a pod that
-// cannot reach the indexer behaves exactly as it would without this set.
+// Until both sets have loaded, every name is reported known (fail open). With a
+// snapshot that window is just the first V2 listing (~0.5s from in-cluster algod).
 //
 // The loader starts on the first Known call, i.e. once the server is actually answering
 // queries, and stops on Stop. Starting lazily rather than from a CoreDNS OnStartup hook
@@ -101,9 +138,12 @@ type KnownNames struct {
 	done      chan struct{} // closed when the loader has fully stopped
 }
 
+// NewKnownNames builds the set. indexerClient is used only when no V1 snapshot is
+// embedded for registryID; with neither, the set never becomes ready and every name is
+// reported known.
 func NewKnownNames(algodClient *algod.Client, indexerClient *indexer.Client, registryID uint64) *KnownNames {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &KnownNames{
+	k := &KnownNames{
 		algod:      algodClient,
 		indexer:    indexerClient,
 		registryID: registryID,
@@ -115,6 +155,10 @@ func NewKnownNames(algodClient *algod.Client, indexerClient *indexer.Client, reg
 		cancel:     cancel,
 		done:       make(chan struct{}),
 	}
+	if set, ok := v1Snapshot(registryID); ok {
+		k.v1.Store(&set)
+	}
+	return k
 }
 
 func (k *KnownNames) v2Key(name string) uint64 {
@@ -188,7 +232,9 @@ func (k *KnownNames) Stop() {
 func (k *KnownNames) run(ctx context.Context) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	wg.Go(func() { k.loadV1UntilSuccess(ctx) })
+	if k.v1.Load() == nil && k.indexer != nil {
+		wg.Go(func() { k.loadV1UntilSuccess(ctx) })
+	}
 
 	ticker := time.NewTicker(k.refresh)
 	defer ticker.Stop()

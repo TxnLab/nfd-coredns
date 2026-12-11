@@ -84,7 +84,6 @@ algo.xyz {
     nfd {
         node https://mainnet-api.4160.nodely.dev   # Algorand algod API URL (required)
         token ""                                    # algod auth token (optional)
-        indexer https://mainnet-idx.4160.nodely.dev # Indexer URL: enables the known-names set (optional)
         registryid 760937186                        # NFD Registry app ID
         cachemins 5                                 # LRU cache TTL in minutes (overrides the default of 1)
         algoxyzip 34.111.170.195                    # A record IP for placeholder responses (overrides 34.8.101.7)
@@ -107,15 +106,23 @@ algo.xyz {
 | `registryid` | No | `760937186` | NFD Registry smart contract application ID |
 | `cachemins` | No | `1` | Cache TTL in minutes |
 | `algoxyzip` | No | `34.8.101.7` | Default A record IP for expired/unowned NFDs |
-| `indexer` | No | — (disabled) | Algorand indexer URL. Enables the known-names set: lookups for names that don't exist on chain get their own small fetch budget, so a random-name flood can't starve real NFDs (see below) |
+| `indexer` | No | — | Algorand indexer URL. Only needed for a registry with no embedded V1 snapshot (mainnet and testnet ship one, so it is unused there); it then supplies the V1 names for the known-names set (see below) |
 
 ### Known-names set (random-name flood protection)
 
-With `indexer` set, each pod loads the set of every existing NFD name in the background:
-V2 names and segments from the registry's box listing via algod (about 57k names, ~2s,
-reloaded every 5 minutes), and V1-only names from the registry's opted-in LSIG accounts
-via the indexer (about 33k, ~7s, loaded once, since V1 minting is permanently closed). It
-holds 8-byte hash prefixes, under 1MB.
+Each pod keeps the set of every existing NFD name:
+
+- **V2 names and segments** come from the registry's box listing via algod (about 57k
+  names, ~0.5s in-cluster), loaded on the first query and reloaded every 5 minutes.
+- **V1-only names** have no registry box; they exist as LSIG accounts opted into the
+  registry. V1 minting is permanently closed, so this list never grows. It is embedded
+  in the binary (`internal/nfd/v1names/<registry>.bin`: about 33k mainnet, 11k testnet)
+  and available instantly. A V1 NFD that upgrades to V2/V3 gains a registry box, so the
+  V2 listing covers it. One that disappears only leaves a harmless extra entry. For a
+  registry without a snapshot, the list is loaded once from `indexer`.
+
+The set holds 8-byte hash prefixes, under 1MB. To regenerate the snapshots (only ever needed
+to drop entries), run `go generate ./internal/nfd`.
 
 The set only routes lookups; it never answers them by itself:
 
@@ -126,8 +133,8 @@ The set only routes lookups; it never answers them by itself:
   algod. NXDOMAIN, unlike SERVFAIL, is negatively cached by resolvers, so the flood doesn't
   come back as retries.
 
-Until both halves have loaded, or if the indexer is unreachable, every name is treated as
-known: behavior is then the same as without `indexer`.
+Until both halves have loaded, every name is treated as known, so behavior is the same as
+without the set. With an embedded snapshot, that window is just the first V2 listing.
 
 ## Building
 
@@ -168,12 +175,14 @@ go test -v -run TestGetNfdRRs ./internal/nfd
 ├── Corefile                 # Example CoreDNS configuration (algo.xyz + dotalgo.io blocks)
 ├── Dockerfile               # Multi-stage Docker build (golang → scratch)
 ├── CLAUDE.md                # Repo guidance for Claude Code, incl. invariants and gotchas
+├── tools/genv1names/        # Generates internal/nfd/v1names snapshots from an indexer
 ├── internal/
 │   ├── nfd/
 │   │   ├── nfdrr.go         # NfdRRHandler — lookup orchestration with LRU caching
 │   │   ├── fetch.go         # NfdFetcher — Algorand blockchain queries
 │   │   ├── guardedfetch.go  # Dedup, concurrency cap, and timeout around algod fetches
 │   │   ├── knownnames.go    # Set of existing NFD names (registry boxes + V1 accounts)
+│   │   ├── v1names/         # Embedded V1 name snapshots, one per registry (go generate)
 │   │   ├── dnsjson.go       # JSON DNS record → DNS RR conversion
 │   │   └── misc.go          # NFD name validation
 │   └── zones/

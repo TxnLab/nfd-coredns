@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,15 +26,67 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testRegistryID = 760937186
+const (
+	// testRegistryID has no embedded V1 snapshot, so unit tests control both sets.
+	testRegistryID    = 1234567
+	mainnetRegistryID = 760937186
+	testnetRegistryID = 84366825
+)
 
 func v1Address(t *testing.T, name string) types.Address {
 	t.Helper()
-	lsig, err := GetNFDSigNameLSIG(name, testRegistryID)
+	return v1AddressFor(t, name, testRegistryID)
+}
+
+func v1AddressFor(t *testing.T, name string, registryID uint64) types.Address {
+	t.Helper()
+	lsig, err := GetNFDSigNameLSIG(name, registryID)
 	require.NoError(t, err)
 	addr, err := lsig.Address()
 	require.NoError(t, err)
 	return addr
+}
+
+// The embedded mainnet snapshot must contain real V1-only NFDs (verified on chain to
+// have no registry box), and a snapshot registry needs no indexer.
+func TestV1Snapshot_Mainnet(t *testing.T) {
+	require.True(t, HasV1Snapshot(mainnetRegistryID))
+	require.True(t, HasV1Snapshot(testnetRegistryID))
+	assert.False(t, HasV1Snapshot(testRegistryID))
+
+	set, ok := v1Snapshot(mainnetRegistryID)
+	require.True(t, ok)
+	assert.Greater(t, len(set), 30000)
+	assert.True(t, slices.IsSorted(set))
+	for _, n := range []string{"janestreet.algo", "ravencoin.algo", "moonbag.algo", "theprincess.algo", "botique.algo", "nftstudio.algo", "mailboxmoney.algo"} {
+		addr := v1AddressFor(t, n, mainnetRegistryID)
+		assert.True(t, set.has(keyPrefix(addr[:])), n)
+	}
+	assert.False(t, set.has(keyPrefix(GetRegistryBoxNameForNFD("random-flood-name.algo"))))
+
+	// V1 is ready at construction; only the V2 listing is outstanding.
+	k := NewKnownNames(nil, nil, mainnetRegistryID)
+	k.Stop()
+	assert.NotNil(t, k.v1.Load())
+	assert.True(t, k.Known("random-flood-name.algo"), "fail open until V2 loads")
+	v2 := newPrefixSet(nil)
+	k.v2.Store(&v2)
+	assert.True(t, k.Known("janestreet.algo"))
+	assert.False(t, k.Known("random-flood-name.algo"))
+}
+
+// With a snapshot, the loader lists only V2 and never calls the indexer.
+func TestKnownNames_SnapshotSkipsIndexer(t *testing.T) {
+	chain := &fakeChain{}
+	ac, ic := chain.servers(t)
+	k := NewKnownNames(ac, ic, mainnetRegistryID)
+	defer k.Stop()
+
+	k.Known("x.algo")
+	require.Eventually(t, func() bool { return !k.Known("random-flood-name.algo") }, 2*time.Second, time.Millisecond)
+	assert.True(t, k.Known("janestreet.algo"))
+	assert.Zero(t, chain.v1Calls.Load(), "indexer must not be called when a snapshot is embedded")
+	assert.NotZero(t, chain.v2Calls.Load())
 }
 
 // loadedKnownNames returns a KnownNames whose sets are already loaded with v2Names
@@ -246,7 +300,7 @@ func TestKnownNames_ListV1Paginates(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		q := r.URL.Query()
-		if q.Get("application-id") != "760937186" || q.Get("exclude") != "all" {
+		if q.Get("application-id") != strconv.Itoa(testRegistryID) || q.Get("exclude") != "all" {
 			http.Error(w, "unexpected query "+r.URL.RawQuery, http.StatusBadRequest)
 			return
 		}
@@ -444,7 +498,7 @@ func TestKnownNames_LiveMainnet(t *testing.T) {
 	require.NoError(t, err)
 	ic, err := indexer.MakeClient("https://mainnet-idx.4160.nodely.dev", "")
 	require.NoError(t, err)
-	k := NewKnownNames(ac, ic, testRegistryID)
+	k := NewKnownNames(ac, ic, mainnetRegistryID)
 	k.Stop() // the lists are loaded explicitly below; no background loader
 
 	ctx := context.Background()
@@ -456,8 +510,21 @@ func TestKnownNames_LiveMainnet(t *testing.T) {
 	v1, err := k.listV1(ctx)
 	require.NoError(t, err)
 	t.Logf("V1 accounts: %d (%s)", len(v1), time.Since(start))
+
+	// The embedded snapshot must still cover every V1 account on chain (V1 can't grow;
+	// a miss means the snapshot is stale and must be regenerated with go generate).
+	snap, ok := v1Snapshot(mainnetRegistryID)
+	require.True(t, ok)
+	var missing int
+	for _, key := range v1 {
+		if !snap.has(key) {
+			missing++
+		}
+	}
+	assert.Zero(t, missing, "live V1 accounts missing from the embedded snapshot")
+
 	k.v2.Store(&v2)
-	k.v1.Store(&v1)
+	k.v1.Store(&snap)
 
 	for _, n := range []string{
 		"patrick.algo", "agoogle.algo", "chaingang.algo", // V2

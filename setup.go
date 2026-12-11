@@ -62,11 +62,17 @@ func setupNfd(c *caddy.Controller) error {
 	// Optional known-names set: routes lookups for names that don't exist on chain away
 	// from the main fetch budget. Its loader starts on the first query (not OnStartup:
 	// a reload whose servers fail to bind never runs OnShutdown) and stops on shutdown.
+	// Enabled when the V1 names are available: from the embedded snapshot for this
+	// registry (mainnet and testnet ship one; the indexer is then unused), else from
+	// the `indexer` directive.
 	var knownNames *nfd.KnownNames
-	if pluginCfg.indexerUrl != "" {
-		indexerClient, err := indexer.MakeClient(pluginCfg.indexerUrl, "")
-		if err != nil {
-			return plugin.Error(pluginName, err)
+	if nfd.HasV1Snapshot(pluginCfg.registryID) || pluginCfg.indexerUrl != "" {
+		var indexerClient *indexer.Client
+		if pluginCfg.indexerUrl != "" && !nfd.HasV1Snapshot(pluginCfg.registryID) {
+			indexerClient, err = indexer.MakeClient(pluginCfg.indexerUrl, "")
+			if err != nil {
+				return plugin.Error(pluginName, err)
+			}
 		}
 		knownNames = nfd.NewKnownNames(algoClient, indexerClient, pluginCfg.registryID)
 		c.OnShutdown(func() error {

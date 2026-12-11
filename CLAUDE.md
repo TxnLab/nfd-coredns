@@ -91,7 +91,7 @@ flat list:
 | `internal/nfd/nfdrr.go` | `NfdRRHandler` — root/segment resolution, merge-vs-delegate, two-tier LRU cache |
 | `internal/nfd/fetch.go` | `NfdFetcher` — algod queries, registry box/LSIG lookup, TEAL state decode, expiry/ownership/version checks |
 | `internal/nfd/guardedfetch.go` | `guardedFetcher` — singleflight, concurrency budget, per-fetch timeout around `NfdFetcher`; `NewAlgodTransport` |
-| `internal/nfd/knownnames.go` | `KnownNames` — set of existing NFD names (registry boxes via algod + V1 LSIG accounts via indexer) used to route lookups |
+| `internal/nfd/knownnames.go` | `KnownNames` — set of existing NFD names (registry boxes via algod + V1 LSIG accounts from the embedded `v1names/` snapshot, or the indexer) used to route lookups |
 | `internal/nfd/dnsjson.go` | `JsonRr` ⇄ `dns.RR` conversion, `ConvertOriginRefs` scope enforcement, `MergeJsonRrrs` |
 | `internal/nfd/misc.go` | `isValidNFDName` — `a-z0-9` only, 1-27 chars/label, max one segment level |
 | `internal/zones/` | **Two** embedded zone files: `algo.xyz` and `dotalgo.io` |
@@ -280,16 +280,25 @@ Behavior that is easy to break and not obvious from a single file:
       V1-only NFD costs four (registry box 404, V1 account, app, boxes).
 
 16. **The known-names set routes lookups; it must never answer them by itself.**
-    `KnownNames` (`internal/nfd/knownnames.go`, enabled by the `indexer` directive)
-    holds 8-byte prefixes of every registry name box (`sha256("name/"+name)`, 32-byte
-    boxes only; segments have them too) and every LSIG account opted into the registry
-    (V1-only names, about a quarter of real traffic, have no box). `guardedFetcher` sends
+    `KnownNames` (`internal/nfd/knownnames.go`) holds 8-byte prefixes of every registry
+    name box (`sha256("name/"+name)`, 32-byte boxes only; segments have them too) and every
+    LSIG account opted into the registry (V1-only names, about a quarter of real traffic,
+    have no box). It is enabled when the registry has an embedded V1 snapshot
+    (`internal/nfd/v1names/<registryID>.bin`; mainnet and testnet ship one) or when
+    `indexer` is set. A snapshot takes precedence, and the indexer is then never called. `guardedFetcher` sends
     names outside the set to a 4-slot probe lane, and only when that lane is full presumes
     them absent (`ErrNfdNotFound`, so NXDOMAIN and negatively cached). Invariants:
     - **Fail open.** Until *both* halves load, `Known` is true for everything. A V2-only
       set would route every V1 name as unknown.
-    - **V1 loads once.** V1 minting is permanently closed, so that set can only shrink. Only
-      the V2 listing reloads (every 5 minutes, keeping the previous set on failure). A name
+    - **V1 never needs reloading.** V1 minting is permanently closed, so the snapshot is
+      complete forever. A V1 NFD that upgrades to V2/V3 gains a registry box, so the V2
+      listing covers it. One that disappears is a harmless extra entry (routed as known,
+      then fetched). Before the snapshot, the V1 load from the Nodely indexer took 7–15s.
+      All that time the set failed open and sent every flood name to algod, which
+      CPU-starved a pod into failing liveness. Never make the snapshot path wait on the
+      network. `go generate ./internal/nfd` (`tools/genv1names`) regenerates it, and the
+      `NFD_LIVE` test fails if live V1 accounts are missing from it. Only the V2 listing
+      reloads (every 5 minutes, keeping the previous set on failure). A name
       found **through the probe lane** is `Add`ed at once. Main-lane finds are not added:
       they are already in the set, and re-adding them would copy the whole V2 set into
       `extra` under a write lock.
@@ -346,4 +355,6 @@ Nine test files, all table-driven with `t.Run`, using testify (`assert`/`require
 fallback, the known-names loader) is tested against `httptest` servers through the real SDK
 clients. `server_test.go` holds two real-server tests (embedded-zone CNAME, known-names wiring).
 `TestKnownNames_LiveMainnet` hits the public Nodely endpoints and runs only with `NFD_LIVE=1`.
-No testdata dirs, no golden files, no mock framework, no `go:generate`.
+It also checks that the embedded V1 snapshot covers every live V1 account.
+No testdata dirs, no golden files, no mock framework. The only `go:generate` is the V1
+snapshot (`internal/nfd/knownnames.go` → `tools/genv1names`), which needs network access.

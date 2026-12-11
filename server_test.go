@@ -33,32 +33,43 @@ const serverCorefile = `algo.xyz:0 {
 	}
 }`
 
-// TestKnownNamesWiring runs the plugin with `indexer` set against fake algod/indexer
-// endpoints: the known-names loader must not start at setup, must start on the first
-// query, and must list both the registry boxes (algod) and registry accounts (indexer).
+// TestKnownNamesWiring runs the plugin against fake algod/indexer endpoints. The
+// known-names loader must not start at setup and must start on the first query. The
+// default (mainnet) registry ships a V1 snapshot, so it lists only the registry boxes
+// and never calls the indexer; a registry without one takes V1 from `indexer`.
 func TestKnownNamesWiring(t *testing.T) {
-	var boxListings, accountSearches atomic.Int32
-	algodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/boxes"):
-			boxListings.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"boxes":[],"round":1}`))
-		default: // registry box by name, V1 account: the queried name doesn't exist
-			http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(algodSrv.Close)
-	idxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		accountSearches.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"accounts":[]}`))
-	}))
-	t.Cleanup(idxSrv.Close)
+	tests := []struct {
+		name        string
+		extraConfig string
+		wantIndexer bool
+	}{
+		{name: "embedded snapshot, indexer unused", extraConfig: "", wantIndexer: false},
+		{name: "no snapshot, V1 from indexer", extraConfig: "registryid 1234567", wantIndexer: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var boxListings, accountSearches atomic.Int32
+			algodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/boxes"):
+					boxListings.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"boxes":[],"round":1}`))
+				default: // registry box by name, V1 account: the queried name doesn't exist
+					http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(algodSrv.Close)
+			idxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				accountSearches.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"accounts":[]}`))
+			}))
+			t.Cleanup(idxSrv.Close)
 
-	caddy.Quiet = true
-	dnsserver.Quiet = true
-	corefile := `algo.xyz:0 {
+			caddy.Quiet = true
+			dnsserver.Quiet = true
+			corefile := `algo.xyz:0 {
 	rewrite stop {
 		name regex (.*)\.algo\.xyz {1}.algo
 		answer name (.*)\.algo {1}.algo.xyz
@@ -66,23 +77,33 @@ func TestKnownNamesWiring(t *testing.T) {
 	nfd {
 		node ` + algodSrv.URL + `
 		indexer ` + idxSrv.URL + `
+		` + tt.extraConfig + `
 	}
 }`
-	instance, err := caddy.Start(corefileInput(corefile))
-	require.NoError(t, err)
-	t.Cleanup(func() { instance.Stop() })
-	addr := instance.Servers()[0].LocalAddr().String()
+			instance, err := caddy.Start(corefileInput(corefile))
+			require.NoError(t, err)
+			t.Cleanup(func() { instance.Stop() })
+			addr := instance.Servers()[0].LocalAddr().String()
 
-	assert.Zero(t, boxListings.Load()+accountSearches.Load(), "loader must not start before the first query")
+			assert.Zero(t, boxListings.Load()+accountSearches.Load(), "loader must not start before the first query")
 
-	req := new(dns.Msg)
-	req.SetQuestion("doesnotexist.algo.xyz.", dns.TypeA)
-	resp, err := dns.Exchange(req, addr)
-	require.NoError(t, err)
-	assert.Equal(t, dns.RcodeToString[dns.RcodeNameError], dns.RcodeToString[resp.Rcode])
+			req := new(dns.Msg)
+			req.SetQuestion("doesnotexist.algo.xyz.", dns.TypeA)
+			resp, err := dns.Exchange(req, addr)
+			require.NoError(t, err)
+			assert.Equal(t, dns.RcodeToString[dns.RcodeNameError], dns.RcodeToString[resp.Rcode])
 
-	require.Eventually(t, func() bool { return boxListings.Load() > 0 && accountSearches.Load() > 0 },
-		5*time.Second, 5*time.Millisecond, "first query starts loading both sets")
+			require.Eventually(t, func() bool { return boxListings.Load() > 0 }, 5*time.Second, 5*time.Millisecond,
+				"first query starts the registry box listing")
+			if tt.wantIndexer {
+				require.Eventually(t, func() bool { return accountSearches.Load() > 0 }, 5*time.Second, 5*time.Millisecond,
+					"V1 accounts loaded from the indexer")
+			} else {
+				time.Sleep(50 * time.Millisecond)
+				assert.Zero(t, accountSearches.Load(), "the embedded V1 snapshot replaces the indexer")
+			}
+		})
+	}
 }
 
 type corefileInput string
