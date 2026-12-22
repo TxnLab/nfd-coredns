@@ -2,7 +2,7 @@ $ORIGIN algo.xyz.
 $TTL 300
 
 @       IN      SOA     ns1.nfdomains.dev. hostmaster.ns1.nfdomains.dev. (
-                             2026050901 ; Serial
+                             2026122101 ; Serial
                              4H         ; Refresh
                              1H         ; Retry
                              7D         ; Expire
@@ -21,5 +21,8 @@ $TTL 300
 _acme-challenge 14400 IN CNAME ad18d7ed-b148-4c81-80fc-42b5510aaaae.10.authorize.certificatemanager.goog.
 
 @ 3600 IN TXT google-site-verification=ssLKPaD_nABXtAp8usSDmm98Bg5-_7OdCcOp7gAsxpc
+
+; Google Workspace, for abuse@ and security@algo.xyz (required by the Public Suffix List)
+@ 3600 IN MX 1 smtp.google.com.
 
 _psl 3600 IN TXT https://github.com/publicsuffix/list/pull/2782

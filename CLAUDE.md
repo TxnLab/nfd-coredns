@@ -353,7 +353,7 @@ Nine test files, all table-driven with `t.Run`, using testify (`assert`/`require
 `mockNextPlugin`, `testResponseWriter` in `nfd_test.go`; `mockNfdFetcher` in
 `nfdrr_test.go`. Code that talks to algod or the indexer (box pagination, the V2→V1
 fallback, the known-names loader) is tested against `httptest` servers through the real SDK
-clients. `server_test.go` holds two real-server tests (embedded-zone CNAME, known-names wiring).
+clients. `server_test.go` holds three real-server tests (embedded-zone CNAME, apex MX, known-names wiring).
 `TestKnownNames_LiveMainnet` hits the public Nodely endpoints and runs only with `NFD_LIVE=1`.
 It also checks that the embedded V1 snapshot covers every live V1 account.
 No testdata dirs, no golden files, no mock framework. The only `go:generate` is the V1
