@@ -112,6 +112,28 @@ func (c corefileInput) Body() []byte       { return []byte(c) }
 func (c corefileInput) Path() string       { return "Corefile" }
 func (c corefileInput) ServerType() string { return "dns" }
 
+// TestEmbeddedZoneApexMX checks that mail for algo.xyz itself (abuse@, security@) has
+// somewhere to go. The apex MX comes from the embedded zone, not from an NFD.
+func TestEmbeddedZoneApexMX(t *testing.T) {
+	caddy.Quiet = true
+	dnsserver.Quiet = true
+	instance, err := caddy.Start(corefileInput(serverCorefile))
+	require.NoError(t, err)
+	t.Cleanup(func() { instance.Stop() })
+
+	req := new(dns.Msg)
+	req.SetQuestion("algo.xyz.", dns.TypeMX)
+	resp, err := dns.Exchange(req, instance.Servers()[0].LocalAddr().String())
+	require.NoError(t, err)
+
+	assert.Equal(t, dns.RcodeToString[dns.RcodeSuccess], dns.RcodeToString[resp.Rcode])
+	require.Len(t, resp.Answer, 1)
+	mx, ok := resp.Answer[0].(*dns.MX)
+	require.True(t, ok, "expected MX, got %s", resp.Answer[0])
+	assert.Equal(t, "algo.xyz.", mx.Hdr.Name)
+	assert.Equal(t, "smtp.google.com.", mx.Mx)
+}
+
 // TestEmbeddedZoneOutOfZoneCNAME runs the plugin chain in a real server, which
 // the file plugin needs to resolve a CNAME target outside its zones. The
 // _acme-challenge CNAME is how Certificate Manager renews the algo.xyz cert: it
